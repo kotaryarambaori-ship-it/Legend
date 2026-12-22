@@ -151,6 +151,31 @@ app.get('/api/medicine-search', async (req, res) => {
   }
 });
 
+app.get('/api/medicine-images', async (req, res) => {
+  const term = String(req.query.q || '').trim();
+  if (term.length < 2) return res.status(400).json({ error: 'Enter at least 2 letters.' });
+  const apiKey = process.env.SERPAPI_API_KEY;
+  if (!apiKey) return res.status(503).json({ error: 'Online medicine photos are not configured yet. Add SERPAPI_API_KEY in Render Environment.' });
+  try {
+    const url = new URL('https://serpapi.com/search.json');
+    url.searchParams.set('engine', 'google_images');
+    url.searchParams.set('q', term + ' medicine packaging India');
+    url.searchParams.set('api_key', apiKey);
+    const response = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!response.ok) throw new Error('Online image search service unavailable');
+    const data = await response.json();
+    const results = Array.isArray(data.images_results) ? data.images_results : [];
+    res.json({ results: results.slice(0, 12).map(item => ({
+      image: typeof item.thumbnail === 'string' && item.thumbnail.startsWith('https://') ? item.thumbnail : '',
+      title: String(item.title || '').slice(0, 180),
+      source: String(item.source || '').slice(0, 100)
+    })).filter(item => item.image) });
+  } catch (err) {
+    console.error(err);
+    res.status(502).json({ error: 'Online medicine photos are temporarily unavailable. Please try again.' });
+  }
+});
+
 app.get('/api/admin/appointments', isAdmin, async (_req, res) => {
   try { const { rows } = await pool.query('SELECT * FROM appointments ORDER BY created_at DESC LIMIT 200'); res.json(rows); }
   catch (err) { console.error(err); res.status(500).json({ error: 'Could not load appointments.' }); }
