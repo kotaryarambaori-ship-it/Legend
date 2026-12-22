@@ -67,6 +67,16 @@ async function initDb() {
       id BIGSERIAL PRIMARY KEY, patient_name TEXT NOT NULL, phone TEXT NOT NULL,
       preferred_date DATE, preferred_time TEXT, reason TEXT, created_at TIMESTAMPTZ DEFAULT NOW()
     );
+    ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_id TEXT;
+    ALTER TABLE appointments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+    ALTER TABLE appointments ADD COLUMN IF NOT EXISTS token_no INTEGER;
+    CREATE TABLE IF NOT EXISTS patients (
+      id BIGSERIAL PRIMARY KEY, patient_id TEXT UNIQUE NOT NULL, patient_name TEXT NOT NULL, phone TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS daily_token_counters (visit_date DATE PRIMARY KEY, last_token INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS prescriptions (
+      id BIGSERIAL PRIMARY KEY, patient_id TEXT, patient_name TEXT NOT NULL, phone TEXT, diagnosis TEXT, medicines TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW()
+    );
     CREATE TABLE IF NOT EXISTS enquiries (
       id BIGSERIAL PRIMARY KEY, patient_name TEXT NOT NULL, phone TEXT NOT NULL,
       message TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW()
@@ -95,13 +105,23 @@ app.post('/api/admin/login', (req, res) => {
   res.json({ token: makeToken() });
 });
 
+app.post('/api/patients', async (req, res) => {
+  const { name, phone } = req.body || {};
+  if (!name?.trim() || !phone?.trim()) return res.status(400).json({ error: 'Name and phone are required.' });
+  try {
+    const patientId = 'DRS-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    await pool.query('INSERT INTO patients (patient_id, patient_name, phone) VALUES ($1,$2,$3)', [patientId, name.trim(), phone.trim()]);
+    res.status(201).json({ message: 'Patient registered.', patient_id: patientId });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Could not register patient. Please try again.' }); }
+});
+
 app.post('/api/appointments', async (req, res) => {
-  const { name, phone, date, time, reason } = req.body || {};
+  const { name, phone, date, time, reason, patient_id } = req.body || {};
   if (!name?.trim() || !phone?.trim()) return res.status(400).json({ error: 'Name and phone are required.' });
   try {
     await pool.query(
-      'INSERT INTO appointments (patient_name, phone, preferred_date, preferred_time, reason) VALUES ($1,$2,$3,$4,$5)',
-      [name.trim(), phone.trim(), date || null, time || null, String(reason || '').trim()]
+      'INSERT INTO appointments (patient_name, phone, patient_id, preferred_date, preferred_time, reason) VALUES ($1,$2,$3,$4,$5,$6)',
+      [name.trim(), phone.trim(), String(patient_id || '').trim() || null, date || null, time || null, String(reason || '').trim()]
     );
     res.status(201).json({ message: 'Appointment request received. The clinic will contact you to confirm.' });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Could not save appointment. Please try again.' }); }
@@ -179,6 +199,40 @@ app.get('/api/medicine-images', async (req, res) => {
 app.get('/api/admin/appointments', isAdmin, async (_req, res) => {
   try { const { rows } = await pool.query('SELECT * FROM appointments ORDER BY created_at DESC LIMIT 200'); res.json(rows); }
   catch (err) { console.error(err); res.status(500).json({ error: 'Could not load appointments.' }); }
+});
+app.patch('/api/admin/appointments/:id', isAdmin, async (req, res) => {
+  const status = String(req.body.status || '');
+  if (!['confirmed','cancelled'].includes(status)) return res.status(400).json({ error: 'Invalid appointment status.' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query('SELECT id, preferred_date, status FROM appointments WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!found.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Appointment not found.' }); }
+    let tokenNo = null;
+    if (status === 'confirmed' && found.rows[0].preferred_date) {
+      const counter = await client.query('INSERT INTO daily_token_counters (visit_date,last_token) VALUES ($1,1) ON CONFLICT (visit_date) DO UPDATE SET last_token=daily_token_counters.last_token+1 RETURNING last_token', [found.rows[0].preferred_date]);
+      tokenNo = counter.rows[0].last_token;
+    }
+    await client.query('UPDATE appointments SET status=$1, token_no=$2 WHERE id=$3', [status, tokenNo, req.params.id]);
+    await client.query('COMMIT'); res.json({ message: 'Appointment updated.', status, token_no: tokenNo });
+  } catch (err) { await client.query('ROLLBACK'); console.error(err); res.status(500).json({ error: 'Could not update appointment.' }); } finally { client.release(); }
+});
+app.get('/api/admin/patients', isAdmin, async (_req,res)=>{
+  try { const { rows } = await pool.query('SELECT patient_id, patient_name, phone, created_at FROM patients ORDER BY created_at DESC LIMIT 300'); res.json(rows); }
+  catch(err) { console.error(err); res.status(500).json({ error: 'Could not load patients.' }); }
+});
+app.get('/api/admin/prescriptions', isAdmin, async (_req,res)=>{
+  try { const { rows } = await pool.query('SELECT * FROM prescriptions ORDER BY created_at DESC LIMIT 200'); res.json(rows); }
+  catch(err) { console.error(err); res.status(500).json({ error: 'Could not load prescriptions.' }); }
+});
+app.post('/api/admin/prescriptions', isAdmin, async (req,res)=>{
+  const { patient_id, patient_name, phone, diagnosis, medicines } = req.body || {};
+  if (!patient_name?.trim() || !medicines?.trim()) return res.status(400).json({ error: 'Patient name and prescription instructions are required.' });
+  try {
+    if (patient_id?.trim()) { const match = await pool.query('SELECT 1 FROM patients WHERE patient_id=$1', [patient_id.trim()]); if (!match.rows.length) return res.status(400).json({ error: 'Patient ID was not found. Check the ID or leave it blank.' }); }
+    const { rows } = await pool.query('INSERT INTO prescriptions (patient_id,patient_name,phone,diagnosis,medicines) VALUES ($1,$2,$3,$4,$5) RETURNING id', [String(patient_id||'').trim()||null,patient_name.trim(),String(phone||'').trim()||null,String(diagnosis||'').trim(),medicines.trim()]);
+    res.status(201).json({ message: 'Prescription saved.', id: rows[0].id });
+  } catch(err) { console.error(err); res.status(500).json({ error: 'Could not save prescription.' }); }
 });
 app.get('/api/admin/enquiries', isAdmin, async (_req, res) => {
   try { const { rows } = await pool.query('SELECT * FROM enquiries ORDER BY created_at DESC LIMIT 200'); res.json(rows); }
