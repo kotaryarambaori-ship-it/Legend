@@ -206,10 +206,12 @@ app.patch('/api/admin/appointments/:id', isAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const found = await client.query('SELECT id, preferred_date, status FROM appointments WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const found = await client.query('SELECT id, preferred_date, status, token_no FROM appointments WHERE id=$1 FOR UPDATE', [req.params.id]);
     if (!found.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Appointment not found.' }); }
     let tokenNo = null;
-    if (status === 'confirmed' && found.rows[0].preferred_date) {
+    if (status === 'confirmed' && found.rows[0].status === 'confirmed' && found.rows[0].token_no) {
+      tokenNo = found.rows[0].token_no;
+    } else if (status === 'confirmed' && found.rows[0].preferred_date) {
       const counter = await client.query('INSERT INTO daily_token_counters (visit_date,last_token) VALUES ($1,1) ON CONFLICT (visit_date) DO UPDATE SET last_token=daily_token_counters.last_token+1 RETURNING last_token', [found.rows[0].preferred_date]);
       tokenNo = counter.rows[0].last_token;
     }
